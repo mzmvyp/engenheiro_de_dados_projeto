@@ -1,0 +1,375 @@
+# ============================================================
+# CryptoDataLake - Docker Compose
+# ============================================================
+# Sobe toda a infraestrutura com: docker compose up -d
+#
+# Otimizado para máquinas com 16GB RAM.
+# Consumo estimado: ~6-7GB RAM (deixa ~9GB para o Windows + WSL2).
+#
+# Analogia: pense neste arquivo como um Control-M com todos os
+# "jobs" de infraestrutura — cada service é um agente independente.
+# ============================================================
+
+services:
+  # ==========================================================
+  # ZOOKEEPER — Gerencia o cluster Kafka
+  # ==========================================================
+  # O ZooKeeper coordena os brokers do Kafka (eleição de líder,
+  # registro de tópicos, etc). É como o Oracle Clusterware que
+  # gerencia os nós de um RAC.
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.7.1
+    container_name: cryptodl-zookeeper
+    hostname: zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      # Heap reduzido para economizar RAM (default é 512m)
+      KAFKA_HEAP_OPTS: "-Xmx256m -Xms256m"
+    deploy:
+      resources:
+        limits:
+          memory: 384M
+    healthcheck:
+      test: echo ruok | nc localhost 2181 | grep imok
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cryptodl-net
+
+  # ==========================================================
+  # KAFKA — Message Broker (fila de mensagens distribuída)
+  # ==========================================================
+  # Kafka é a "esteira" por onde os dados de trades passam.
+  # Analogia: é como uma fila JMS do Java/Spring, mas distribuída,
+  # persistente e com throughput muito maior.
+  #
+  # O producer (binance_producer.py) escreve nele.
+  # O consumer (Spark Streaming) lê dele.
+  kafka:
+    image: confluentinc/cp-kafka:7.7.1
+    container_name: cryptodl-kafka
+    hostname: kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    ports:
+      # 9092: porta interna (containers se comunicam por aqui)
+      - "9092:9092"
+      # 9093: porta externa (seu código local acessa por aqui)
+      - "9093:9093"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      # Listeners: como o Kafka escuta conexões
+      # INTERNAL = entre containers, EXTERNAL = da sua máquina host
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://localhost:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      # Auto-criar tópicos quando o producer tentar escrever
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 4
+      # Retenção de 7 dias (em ms)
+      KAFKA_LOG_RETENTION_MS: 604800000
+      # Tamanho máximo do log antes de rotacionar (500MB)
+      KAFKA_LOG_RETENTION_BYTES: 536870912
+      # Heap do Kafka — balanceado para 16GB RAM
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+    healthcheck:
+      test: kafka-broker-api-versions --bootstrap-server localhost:9092 > /dev/null 2>&1
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - cryptodl-net
+
+  # ==========================================================
+  # KAFKA INIT — Cria os tópicos na inicialização
+  # ==========================================================
+  # Container efêmero que roda uma vez para criar os tópicos
+  # necessários e depois para. Similar a um script de DDL que
+  # roda no Oracle para criar as tabelas antes do ETL.
+  kafka-init:
+    image: confluentinc/cp-kafka:7.7.1
+    container_name: cryptodl-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      "
+      echo '=== Criando tópicos Kafka ==='
+
+      # Tópico principal: trades brutos da Binance
+      kafka-topics --create --if-not-exists \
+        --bootstrap-server kafka:9092 \
+        --topic crypto.trades.raw \
+        --partitions 4 \
+        --replication-factor 1 \
+        --config retention.ms=604800000
+
+      # Tópico para dados OHLCV agregados (será usado na Semana 2)
+      kafka-topics --create --if-not-exists \
+        --bootstrap-server kafka:9092 \
+        --topic crypto.ohlcv \
+        --partitions 4 \
+        --replication-factor 1
+
+      # Tópico para alertas (anomalias de volume, etc)
+      kafka-topics --create --if-not-exists \
+        --bootstrap-server kafka:9092 \
+        --topic crypto.alerts \
+        --partitions 2 \
+        --replication-factor 1
+
+      echo '=== Tópicos criados ==='
+      kafka-topics --list --bootstrap-server kafka:9092
+      "
+    networks:
+      - cryptodl-net
+
+  # ==========================================================
+  # MINIO — Object Storage S3-compatible
+  # ==========================================================
+  # MinIO simula o Amazon S3 localmente. Nele ficam os arquivos
+  # Delta Lake (Parquet + transaction log).
+  #
+  # Analogia: é como um tablespace do Oracle, mas em vez de
+  # datafiles .dbf, os dados ficam em arquivos Parquet dentro
+  # de "buckets" (equivalente a schemas/tablespaces).
+  minio:
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    container_name: cryptodl-minio
+    hostname: minio
+    ports:
+      # 9000: API S3 (o Spark conecta aqui)
+      - "9000:9000"
+      # 9001: Console web (acesse http://localhost:9001)
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin123}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio-data:/data
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - cryptodl-net
+
+  # ==========================================================
+  # MINIO INIT — Cria o bucket "datalake" na inicialização
+  # ==========================================================
+  # Sem o bucket, o Spark não consegue escrever os dados.
+  # É como fazer o CREATE TABLESPACE antes de criar as tabelas.
+  minio-init:
+    image: minio/mc:RELEASE.2024-11-17T19-35-25Z
+    container_name: cryptodl-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command: |
+      "
+      echo '=== Configurando MinIO ==='
+      mc alias set myminio http://minio:9000 minioadmin minioadmin123
+      mc mb --ignore-existing myminio/datalake
+      mc anonymous set download myminio/datalake
+      echo '=== Bucket datalake criado ==='
+      mc ls myminio/
+      "
+    networks:
+      - cryptodl-net
+
+  # ==========================================================
+  # SPARK MASTER — Coordenador do cluster Spark
+  # ==========================================================
+  # O Spark Master distribui o trabalho entre os Workers.
+  # Analogia: é como o Grid Infrastructure do Oracle que
+  # distribui jobs entre os nós do cluster.
+  #
+  # Acesse a UI em http://localhost:8080
+  spark-master:
+    image: bitnami/spark:3.5.3
+    container_name: cryptodl-spark-master
+    hostname: spark-master
+    ports:
+      # 8080: Web UI do Spark Master
+      - "8080:8080"
+      # 7077: porta de comunicação com Workers e clientes
+      - "7077:7077"
+    environment:
+      SPARK_MODE: master
+      SPARK_MASTER_HOST: spark-master
+      SPARK_MASTER_PORT: 7077
+      SPARK_MASTER_WEBUI_PORT: 8080
+      # Configuração de memória do driver
+      SPARK_DAEMON_MEMORY: 512m
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+    healthcheck:
+      test: curl -f http://localhost:8080 || exit 1
+      interval: 15s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    networks:
+      - cryptodl-net
+
+  # ==========================================================
+  # SPARK WORKER — Executor que processa os dados
+  # ==========================================================
+  # O Worker é quem realmente executa as tarefas de leitura,
+  # transformação e escrita dos dados.
+  # Analogia: é o "parallel execution server" do Oracle que
+  # faz o trabalho pesado em queries paralelas.
+  spark-worker:
+    image: bitnami/spark:3.5.3
+    container_name: cryptodl-spark-worker
+    hostname: spark-worker
+    depends_on:
+      spark-master:
+        condition: service_healthy
+    ports:
+      - "8081:8081"
+    environment:
+      SPARK_MODE: worker
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_WEBUI_PORT: 8081
+      # Memória que este worker disponibiliza para o Spark
+      SPARK_WORKER_MEMORY: 2g
+      # Cores que o worker disponibiliza
+      SPARK_WORKER_CORES: 2
+    deploy:
+      resources:
+        limits:
+          memory: 2560M
+    networks:
+      - cryptodl-net
+
+  # ==========================================================
+  # SPARK SUBMIT — Executa o job de streaming
+  # ==========================================================
+  # Container dedicado para submeter o job de streaming.
+  # Ele conecta no Spark Master e envia o job para execução.
+  # Analogia: é como o sqlplus que submete um script PL/SQL.
+  spark-submit:
+    image: bitnami/spark:3.5.3
+    container_name: cryptodl-spark-submit
+    depends_on:
+      spark-master:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    volumes:
+      - ./spark:/opt/spark-jobs
+      - ./ingestion:/opt/ingestion
+    environment:
+      SPARK_MASTER_URL: spark://spark-master:7077
+      KAFKA_BROKER: kafka:9092
+      KAFKA_TOPIC_TRADES: crypto.trades.raw
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin123}
+      DELTA_BRONZE_PATH: s3a://datalake/bronze/trades/
+      SPARK_CHECKPOINT_DIR: s3a://datalake/checkpoints/streaming/
+    # O job fica rodando continuamente (streaming)
+    # Não inicia automaticamente — use: docker compose up spark-submit
+    command: >
+      bash -c "
+        echo '=== Aguardando Kafka e MinIO estabilizarem... ==='
+        sleep 15
+
+        echo '=== Submetendo job de streaming ==='
+        /opt/bitnami/spark/bin/spark-submit \
+          --master spark://spark-master:7077 \
+          --deploy-mode client \
+          --driver-memory 1g \
+          --executor-memory 1g \
+          --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.3,io.delta:delta-spark_2.12:3.2.1,org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262 \
+          --conf spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension \
+          --conf spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog \
+          --conf spark.hadoop.fs.s3a.endpoint=http://minio:9000 \
+          --conf spark.hadoop.fs.s3a.access.key=minioadmin \
+          --conf spark.hadoop.fs.s3a.secret.key=minioadmin123 \
+          --conf spark.hadoop.fs.s3a.path.style.access=true \
+          --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem \
+          /opt/spark-jobs/streaming_job.py
+      "
+    deploy:
+      resources:
+        limits:
+          memory: 1536M
+    profiles:
+      - streaming
+    networks:
+      - cryptodl-net
+
+  # ==========================================================
+  # PRODUCER — Binance WebSocket → Kafka
+  # ==========================================================
+  # Container que roda o producer Python. Ele conecta na API
+  # pública da Binance via WebSocket e envia os trades para o Kafka.
+  producer:
+    build:
+      context: .
+      dockerfile: ingestion/Dockerfile
+    container_name: cryptodl-producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER: kafka:9092
+      KAFKA_TOPIC_TRADES: crypto.trades.raw
+      BINANCE_SYMBOLS: ${BINANCE_SYMBOLS:-btcusdt,ethusdt,solusdt,bnbusdt}
+      BINANCE_WS_BASE_URL: ${BINANCE_WS_BASE_URL:-wss://stream.binance.com:9443/ws}
+      BINANCE_REST_BASE_URL: ${BINANCE_REST_BASE_URL:-https://api.binance.com/api/v3}
+      PYTHONUNBUFFERED: 1
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    profiles:
+      - ingestion
+    restart: unless-stopped
+    networks:
+      - cryptodl-net
+
+# ==========================================================
+# VOLUMES — Persistência de dados
+# ==========================================================
+volumes:
+  minio-data:
+    driver: local
+
+# ==========================================================
+# NETWORKS — Rede compartilhada entre containers
+# ==========================================================
+# Todos os containers ficam na mesma rede, podendo se comunicar
+# pelo hostname. Similar a uma rede TNS do Oracle.
+networks:
+  cryptodl-net:
+    driver: bridge
+    name: cryptodl-net

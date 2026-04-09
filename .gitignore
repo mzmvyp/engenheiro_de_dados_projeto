@@ -1,0 +1,75 @@
+# ============================================================
+# CryptoDataLake — .gitignore
+# ============================================================
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+
+# ---------- Virtual Environment ----------
+venv/
+.venv/
+env/
+ENV/
+
+# ---------- IDEs ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ---------- Environment / Secrets ----------
+.env
+!.env.example
+
+# ---------- Docker ----------
+# Logs de containers locais
+docker-compose.override.yml
+
+# ---------- Spark ----------
+spark-warehouse/
+metastore_db/
+derby.log
+
+# ---------- Delta Lake (dados locais) ----------
+delta_data/
+
+# ---------- MinIO (dados locais) ----------
+minio_data/
+
+# ---------- Airflow ----------
+airflow/logs/
+airflow/plugins/__pycache__/
+
+# ---------- ML ----------
+ml/model_registry/*.pkl
+ml/model_registry/*.joblib
+ml/model_registry/*.json
+!ml/model_registry/.gitkeep
+
+# ---------- Great Expectations ----------
+quality/great_expectations/uncommitted/
+quality/great_expectations/checkpoints/
+
+# ---------- OS ----------
+.DS_Store
+Thumbs.db
+
+# ---------- Pytest ----------
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ---------- Ruff / Linting ----------
+.ruff_cache/
+
+# ---------- Jupyter ----------
+.ipynb_checkpoints/

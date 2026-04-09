@@ -1,0 +1,70 @@
+# ============================================================
+# CryptoDataLake — CI/CD Pipeline (GitHub Actions)
+# ============================================================
+# Roda automaticamente em cada push/PR para garantir qualidade.
+#
+# Jobs:
+# 1. lint: Verifica estilo do código (ruff)
+# 2. test: Roda testes unitários (pytest)
+# 3. docker-build: Verifica que as imagens Docker constroem
+# ============================================================
+
+name: CI Pipeline
+
+on:
+  push:
+    branches: [main, develop, "feature/*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  # ==========================================================
+  # JOB 1: Lint — Verificação de estilo
+  # ==========================================================
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install ruff
+        run: pip install ruff==0.8.4
+
+      - name: Run ruff linter
+        run: ruff check ingestion/ spark/ tests/
+
+  # ==========================================================
+  # JOB 2: Test — Testes unitários
+  # ==========================================================
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Run tests
+        run: python -m pytest tests/ -v --tb=short
+
+  # ==========================================================
+  # JOB 3: Docker Build — Verifica que as imagens constroem
+  # ==========================================================
+  docker-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build producer image
+        run: docker build -f ingestion/Dockerfile -t cryptodl-producer .

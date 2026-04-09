@@ -1,0 +1,11 @@
+# Dependências do módulo de ingestão
+# ==================================
+
+# Cliente Kafka para Python (wrapper da librdkafka — muito mais rápido que kafka-python)
+confluent-kafka==2.6.1
+
+# Cliente WebSocket para conectar na Binance
+websocket-client==1.8.0
+
+# HTTP client para a REST API da Binance (backfill)
+requests==2.32.3
